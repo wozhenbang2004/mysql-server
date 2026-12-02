@@ -15,12 +15,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 3
-      - name: Apply exact candidate and regression inputs
+          fetch-depth: 0
+      - name: Verify the base and install the shared regression input
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD~2)" = 4573da3722ad8cb3395b032b06f990226dd2db4d
+          test -z "$(git diff 4573da3722ad8cb3395b032b06f990226dd2db4d -- . ':(exclude).github/workflows/mysql-121648-candidate.yml')"
           cat > "$RUNNER_TEMP/candidate.patch" <<'PATCH'
           diff --git a/sql/sql_optimizer.cc b/sql/sql_optimizer.cc
           --- a/sql/sql_optimizer.cc
@@ -107,7 +107,6 @@ jobs:
           PATCH
           echo '66216cfaf7e485c1fc2c860c0e50323f5be459fdea391d50b50794004b27f3b4  '${RUNNER_TEMP}'/candidate.patch' | sha256sum -c -
           git apply --check --whitespace=error-all "$RUNNER_TEMP/candidate.patch"
-          git apply "$RUNNER_TEMP/candidate.patch"
           printf '\n' >> mysql-test/t/order_by_limit.test
           cat >> mysql-test/t/order_by_limit.test <<'TEST'
           --echo #
@@ -141,35 +140,66 @@ jobs:
           DROP TABLE t1;
           TEST
           git diff --check
-      - name: Compile patched source
+      - name: Build and record the unmodified optimizer
         shell: bash
         run: |
           set -euo pipefail
-          nproc
-          free -h
-          df -h .
           scripts/ci/bootstrap.sh
           scripts/ci/build.sh debug
-      - name: Record and verify the targeted MTR results
+          log="$RUNNER_TEMP/order_by_limit-stock.log"
+          scripts/ci/mtr.sh --parallel=1 --record main.order_by_limit 2>&1 | tee "$log"
+          grep -Eq 'main[.]order_by_limit.*\[ pass \]' "$log"
+          cp mysql-test/r/order_by_limit.result "$RUNNER_TEMP/order_by_limit-stock.result"
+      - name: Build and record the patched optimizer
         shell: bash
         run: |
           set -euo pipefail
-          log="$RUNNER_TEMP/order_by_limit-record.log"
+          git apply --check --whitespace=error-all "$RUNNER_TEMP/candidate.patch"
+          git apply "$RUNNER_TEMP/candidate.patch"
+          git diff --check
+          scripts/ci/build.sh debug
+          log="$RUNNER_TEMP/order_by_limit-candidate.log"
           scripts/ci/mtr.sh --parallel=1 --record main.order_by_limit 2>&1 | tee "$log"
-          grep -E 'main[.]order_by_limit.*\[ pass \]' "$log"
-          result=$(find mysql-test build/mysql-test -name order_by_limit.result -type f -print | while read -r f; do if grep -q 'Bug#121648: ORDER BY suffix' "$f"; then echo "$f"; break; fi; done)
-          test -n "$result"
-          echo "Generated test result: $result"
-          python3 - "$result" <<'PY'
+          grep -Eq 'main[.]order_by_limit.*\[ pass \]' "$log"
+          cp mysql-test/r/order_by_limit.result "$RUNNER_TEMP/order_by_limit-candidate.result"
+      - name: Compare actual plans and results and replay the expected result
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show 4573da3722ad8cb3395b032b06f990226dd2db4d:mysql-test/r/order_by_limit.result > "$RUNNER_TEMP/previous.result"
+          python3 - "$RUNNER_TEMP" <<'PY'
           import re
           import sys
           from pathlib import Path
-          part = Path(sys.argv[1]).read_text().split("Bug#121648: ORDER BY suffix", 1)[1]
-          print(part)
-          assert re.search(r'(?im)Covering index scan on t1 using PRIMARY \(reverse\).*actual rows=1 loops=1', part), "first query did not read one row in reverse PRIMARY order"
-          assert not re.search(r'(?m)^\s*->\s*Sort:', part), "unexpected filesort in primary key plan"
-          assert re.search(r'(?m)^c0\n128$', part), "unexpected primary key result"
-          assert re.search(r'(?m)^part\n0$', part), "partial composite key lost its tie-breaker"
+
+          directory = Path(sys.argv[1])
+          previous = (directory / "previous.result").read_text().rstrip()
+          marker = "#\n# Bug#121648: ORDER BY suffix after a complete primary key\n#\n"
+
+          def read_result(label):
+              prefix, sep, part = (directory / f"order_by_limit-{label}.result").read_text().partition(marker)
+              assert sep, f"{label}: regression did not execute"
+              assert prefix.rstrip() == previous, f"{label}: unrelated expected output changed"
+              print(f"---- {label} ----\n{part}", flush=True)
+              assert re.search(r"(?m)^c0\n128$", part), f"{label}: wrong primary-key result"
+              assert re.search(r"(?m)^part\n0$", part), f"{label}: composite-key tie-breaker lost"
+              return part
+
+          stock = read_result("stock")
+          candidate = read_result("candidate")
+          assert re.search(r"(?m)^\s*->\s*Sort:", stock), "stock did not reproduce the unnecessary sort"
+          assert re.search(r"(?im)^\s*->\s*(?:Table|(?:Covering )?index) scan on t1\b.*actual rows=128 loops=1", stock), "stock did not read the full fixture"
+          assert re.search(r"(?im)^\s*->\s*(?:Covering )?index scan on t1 using PRIMARY \(reverse\).*actual rows=1 loops=1", candidate), "candidate did not read one reverse PRIMARY row"
+          assert not re.search(r"(?m)^\s*->\s*Sort:", candidate), "candidate still sorts"
           PY
-          scripts/ci/mtr.sh --parallel=1 main.order_by_limit 2>&1 | tee "$RUNNER_TEMP/order_by_limit-retest.log"
-          grep -E 'main[.]order_by_limit.*\[ pass \]' "$RUNNER_TEMP/order_by_limit-retest.log"
+          log="$RUNNER_TEMP/order_by_limit-replay.log"
+          scripts/ci/mtr.sh --parallel=1 main.order_by_limit 2>&1 | tee "$log"
+          grep -Eq 'main[.]order_by_limit.*\[ pass \]' "$log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mysql-121648-mtr-evidence
+          path: |
+            ${{ runner.temp }}/order_by_limit-*.log
+            ${{ runner.temp }}/order_by_limit-*.result
+          if-no-files-found: ignore
