@@ -1,0 +1,43 @@
+name: MySQL 121648 final replay
+'on':
+  push:
+    branches: ['verify/mysql-121648-final']
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fix/mysql-121648-integer-pk-ordering
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact clean candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "cd2e8e0384c20056f89a42ca4ad5efe3331e6e39"
+          test "$(git rev-parse HEAD^)" = "4573da3722ad8cb3395b032b06f990226dd2db4d"
+          test "$(git rev-parse HEAD:sql/sql_optimizer.cc)" = "56092eea3ae4ece943b6a0c567cb4c906d0cc326"
+          test "$(git rev-parse HEAD:mysql-test/t/order_by_limit.test)" = "a1f9d4f173f647398155bdfefa3d5608121902ad"
+          test "$(git rev-parse HEAD:mysql-test/r/order_by_limit.result)" = "7252528f2aef93642694065c4b9e7e337f0efe07"
+          git diff --check HEAD^ HEAD
+      - name: Check formatting with upstream clang-format
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang-format-15
+          clang-format-15 --style=file --dry-run --Werror -- sql/sql_optimizer.cc
+      - name: Build Debug
+        run: |
+          set -euo pipefail
+          scripts/ci/bootstrap.sh
+          scripts/ci/build.sh debug
+      - name: Replay committed classic MTR result
+        run: scripts/ci/mtr.sh --parallel=1 main.order_by_limit
+      - name: Replay committed Hypergraph MTR result
+        run: scripts/ci/mtr.sh --parallel=1 --hypergraph main.order_by_limit
