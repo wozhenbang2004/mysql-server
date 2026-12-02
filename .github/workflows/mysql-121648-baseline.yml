@@ -1,0 +1,112 @@
+name: MySQL #121648 baseline (26.10.0.1)
+'on':
+  push:
+    branches: ['verify/mysql-121648-baseline']
+permissions: {}
+
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Compare ordered primary-key scan with redundant sort
+        shell: bash
+        run: |
+          set -euo pipefail
+          db="mysql-121648-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          image="mysql@sha256:6d7dd5acd92b32f3cb1ff3b10f756ebb8ff5a892e4127f8c863d9b36630fcb5e"
+          out="$RUNNER_TEMP/mysql-121648.txt"
+          cleanup() {
+            rc=$?
+            if (( rc != 0 )); then docker logs --tail 80 "$db" >&2 || true; fi
+            docker rm -fv "$db" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run --platform linux/amd64 --network none --detach --name "$db" \
+            -e MYSQL_ALLOW_EMPTY_PASSWORD=yes "$image" >/dev/null
+          ready=0
+          for ((attempt=0; attempt<120; attempt++)); do
+            # The image also starts a temporary initializer; wait for final PID 1.
+            if docker exec "$db" sh -c 'test "$(cat /proc/1/comm)" = mysqld' 2>/dev/null &&
+               docker exec "$db" mysql --protocol=SOCKET -uroot -NBe 'SELECT 1' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if (( ! ready )); then echo 'MySQL did not become ready within 4 minutes' >&2; exit 1; fi
+
+          docker exec -i "$db" mysql --protocol=SOCKET -uroot --batch --raw --skip-column-names <<'SQL' | tee "$out"
+          SELECT '#version', VERSION(), @@version_with_update, @@version_comment;
+          SELECT '#environment', @@default_storage_engine, @@optimizer_switch;
+          CREATE DATABASE bug121648;
+          USE bug121648;
+          CREATE TABLE t0 (c0 INT NOT NULL, part INT NOT NULL, PRIMARY KEY (c0)) ENGINE=InnoDB;
+          DELIMITER //
+          CREATE PROCEDURE seed_t0()
+          BEGIN
+            DECLARE n INT DEFAULT 1;
+            DECLARE stop_at INT;
+            WHILE n <= 1000000 DO
+              SET stop_at = n + 1000;
+              START TRANSACTION;
+              WHILE n < stop_at DO
+                INSERT INTO t0 (c0, part) VALUES (n, n);
+                SET n = n + 1;
+              END WHILE;
+              COMMIT;
+            END WHILE;
+          END //
+          DELIMITER ;
+          CALL seed_t0();
+          ANALYZE TABLE t0;
+          SELECT '#fixture', COUNT(*), MIN(c0), MAX(c0) FROM t0;
+          SELECT '#pk_query';
+          SELECT c0 FROM t0 ORDER BY c0 DESC LIMIT 1;
+          SELECT '#pk_plan';
+          EXPLAIN ANALYZE FORMAT=TREE SELECT c0 FROM t0 ORDER BY c0 DESC LIMIT 1;
+          SELECT '#redundant_query';
+          SELECT c0 FROM t0 ORDER BY c0 DESC, part DESC LIMIT 1;
+          SELECT '#redundant_plan';
+          EXPLAIN ANALYZE FORMAT=TREE SELECT c0 FROM t0 ORDER BY c0 DESC, part DESC LIMIT 1;
+          SQL
+
+          python3 - "$out" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          raw = Path(sys.argv[1]).read_text()
+          sections = re.split(r"(?m)^#(pk_query|pk_plan|redundant_query|redundant_plan)\n", raw)
+          if len(sections) != 9:
+              sys.exit("Missing expected query/plan output sections")
+          meta = sections[0]
+          results = dict(zip(sections[1::2], sections[2::2]))
+          if not re.search(r"(?m)^#version\t[^\t\n]+\t26\.10\.0\.1(?:-[^\t\n]+)?\t", meta):
+              sys.exit("Unexpected MySQL server version")
+          if "#fixture\t1000000\t1\t1000000" not in meta.splitlines():
+              sys.exit("Unexpected fixture row count or key range")
+          if any(results[case].strip() != "1000000" for case in ("pk_query", "redundant_query")):
+              sys.exit("The two ORDER BY queries must both return c0=1000000")
+
+          def actual_scan_rows(plan, operator):
+              match = re.search(
+                  rf"(?m)^\s*->\s*{operator}[^\n]*?actual time=[^\n]*?\brows=(\S+) loops=(\d+)",
+                  plan,
+              )
+              if match:
+                  return float(match[1]) * int(match[2])
+              return None
+
+          pk, redundant = results["pk_plan"], results["redundant_plan"]
+          pk_rows = actual_scan_rows(pk, r"(?:Covering )?[Ii]ndex scan on t0 using PRIMARY \(reverse\)")
+          redundant_rows = actual_scan_rows(redundant, r"Table scan on t0\b")
+          pk_sort = bool(re.search(r"(?m)^\s*->\s*Sort:", pk))
+          redundant_sort = bool(re.search(r"(?m)^\s*->\s*Sort:", redundant))
+          print(f"PRIMARY-only: reverse index rows={pk_rows}, sort={pk_sort}")
+          print(f"Redundant suffix: table scan rows={redundant_rows}, sort={redundant_sort}")
+          if (pk_rows, pk_sort, redundant_rows, redundant_sort) != (1, False, 1_000_000, True):
+              sys.exit("The reported plan difference did not reproduce on this baseline; inspect log above")
+          print("Reproduced #121648: equal results, but 1 versus 1,000,000 leaf rows and an added sort")
+          PY
