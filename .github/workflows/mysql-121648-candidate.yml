@@ -1,0 +1,174 @@
+name: MySQL 121648 candidate build and MTR
+on:
+  push:
+    branches: ['verify/mysql-121648-native']
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Apply exact candidate and regression inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 4573da3722ad8cb3395b032b06f990226dd2db4d
+          cat > "$RUNNER_TEMP/candidate.patch" <<'PATCH'
+          diff --git a/sql/sql_optimizer.cc b/sql/sql_optimizer.cc
+          --- a/sql/sql_optimizer.cc
+          +++ b/sql/sql_optimizer.cc
+          @@ -41,6 +41,7 @@
+           #include <atomic>
+           #include <bit>
+           #include <cmath>
+          +#include <cstring>
+           #include <deque>
+           #include <limits>
+           #include <memory>
+          @@ -112,6 +113,7 @@
+           #include "sql/sql_join_buffer.h"  // JOIN_CACHE
+           #include "sql/sql_list.h"         // List_iterator_fast
+           #include "sql/sql_planner.h"      // calculate_condition_filter
+          +#include "sql/sql_table.h"
+           #include "sql/sql_test.h"         // print_where
+           #include "sql/sql_tmp_table.h"
+           #include "sql/system_variables.h"
+          @@ -1673,6 +1675,35 @@
+             return false;
+           }
+           
+          +static bool can_use_primary_key_order_prefix(const ORDER *order,
+          +                                             const TABLE *table) {
+          +  if (ha_legacy_type(table->s->db_type()) != DB_TYPE_INNODB ||
+          +      table->s->is_secondary_engine() || table->part_info != nullptr)
+          +    return false;
+          +
+          +  const uint pk = table->s->primary_key;
+          +  if (order->next == nullptr || pk == MAX_KEY) return false;
+          +
+          +  const KEY &primary_key = table->key_info[pk];
+          +  const Item *first = *order->item;
+          +  if (primary_key.user_defined_key_parts != 1 ||
+          +      std::strcmp(primary_key.name, primary_key_name) != 0 ||
+          +      (primary_key.key_part->key_part_flag & HA_PART_KEY_SEG) ||
+          +      first->type() != Item::FIELD_ITEM ||
+          +      down_cast<const Item_field *>(first)->field !=
+          +          primary_key.key_part->field)
+          +    return false;
+          +
+          +  // Only skip comparisons of ordinary columns, not evaluation of expressions.
+          +  for (const ORDER *suffix = order->next; suffix; suffix = suffix->next) {
+          +    const Item *item = *suffix->item;
+          +    if (item->type() != Item::FIELD_ITEM) return false;
+          +    const Field *field = down_cast<const Item_field *>(item)->field;
+          +    if (field->table != table || field->is_gcol()) return false;
+          +  }
+          +  return true;
+          +}
+          +
+           void JOIN::test_skip_sort() {
+             DBUG_TRACE;
+             ASSERT_BEST_REF_IN_JOIN_ORDER(this);
+          @@ -1736,9 +1767,25 @@
+                         skip_sort_order) &&  // which is possibly skippable,
+                        !m_windows_sort)      // and WFs will not shuffle rows
+             {
+          +    ORDER order_prefix;
+          +    ORDER_with_src index_order = order;
+          +    const TABLE *table = tab->table();
+          +    if (m_select_limit != HA_POS_ERROR && query_block->table_count() == 1 &&
+          +        query_block->get_table_list() == table->pos_in_table_list &&
+          +        query_block->get_table_list()->is_base_table() &&
+          +        !query_block->is_grouped() && !query_block->is_distinct() &&
+          +        !query_block->has_windows() &&
+          +        can_use_primary_key_order_prefix(order.order, table)) {
+          +      // A primary key has no ties within the table. Use its order for index
+          +      // selection without changing the ORDER BY list used for filesort.
+          +      order_prefix = *order.order;
+          +      order_prefix.next = nullptr;
+          +      index_order.order = &order_prefix;
+          +    }
+          +
+               int dummy;
+               if ((skip_sort_order = test_if_skip_sort_order(
+          -             tab, order, m_select_limit, false,
+          +             tab, index_order, m_select_limit, false,
+                        &tab->table()->keys_in_use_for_order_by, &dummy))) {
+                 m_ordered_index_usage = ORDERED_INDEX_ORDER_BY;
+                 /*
+          PATCH
+          echo '66216cfaf7e485c1fc2c860c0e50323f5be459fdea391d50b50794004b27f3b4  '${RUNNER_TEMP}'/candidate.patch' | sha256sum -c -
+          git apply --check --whitespace=error-all "$RUNNER_TEMP/candidate.patch"
+          git apply "$RUNNER_TEMP/candidate.patch"
+          printf '\n' >> mysql-test/t/order_by_limit.test
+          cat >> mysql-test/t/order_by_limit.test <<'TEST'
+          --echo #
+          --echo # Bug#121648: ORDER BY suffix after a complete primary key
+          --echo #
+          
+          CREATE TABLE t1 (c0 INT NOT NULL PRIMARY KEY, part INT NOT NULL) ENGINE=InnoDB;
+          INSERT INTO t1
+          WITH RECURSIVE seq(c0) AS (
+            SELECT 1 UNION ALL SELECT c0 + 1 FROM seq WHERE c0 < 128
+          )
+          SELECT c0, c0 % 7 FROM seq;
+          ANALYZE TABLE t1;
+          
+          --replace_regex $elide_costs_and_time_and_row_estimate
+          --skip_if_hypergraph  # Plan assertion targets the classic optimizer.
+          EXPLAIN ANALYZE FORMAT=TREE
+          SELECT c0 FROM t1 ORDER BY c0 DESC, part DESC LIMIT 1;
+          SELECT c0 FROM t1 ORDER BY c0 DESC, part DESC LIMIT 1;
+          DROP TABLE t1;
+          
+          # The first column of a composite primary key is not unique.
+          CREATE TABLE t1 (
+            c0 INT NOT NULL,
+            part INT NOT NULL,
+            val INT NOT NULL,
+            PRIMARY KEY (c0, part)
+          ) ENGINE=InnoDB;
+          INSERT INTO t1 VALUES (1, 0, 9), (2, 0, 9), (2, 1, 1);
+          SELECT part FROM t1 ORDER BY c0 DESC, val DESC LIMIT 1;
+          DROP TABLE t1;
+          TEST
+          git diff --check
+      - name: Compile patched source
+        shell: bash
+        run: |
+          set -euo pipefail
+          nproc
+          free -h
+          df -h .
+          scripts/ci/bootstrap.sh
+          scripts/ci/build.sh debug
+      - name: Record and verify the targeted MTR results
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/order_by_limit-record.log"
+          scripts/ci/mtr.sh --parallel=1 --record main.order_by_limit 2>&1 | tee "$log"
+          grep -E 'main[.]order_by_limit.*\[ pass \]' "$log"
+          result=$(find mysql-test build/mysql-test -name order_by_limit.result -type f -print | while read -r f; do if grep -q 'Bug#121648: ORDER BY suffix' "$f"; then echo "$f"; break; fi; done)
+          test -n "$result"
+          echo "Generated test result: $result"
+          python3 - "$result" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          part = Path(sys.argv[1]).read_text().split("Bug#121648: ORDER BY suffix", 1)[1]
+          print(part)
+          assert re.search(r'(?im)Covering index scan on t1 using PRIMARY \(reverse\).*actual rows=1 loops=1', part), "first query did not read one row in reverse PRIMARY order"
+          assert not re.search(r'(?m)^\s*->\s*Sort:', part), "unexpected filesort in primary key plan"
+          assert re.search(r'(?m)^c0\n128$', part), "unexpected primary key result"
+          assert re.search(r'(?m)^part\n0$', part), "partial composite key lost its tie-breaker"
+          PY
+          scripts/ci/mtr.sh --parallel=1 main.order_by_limit 2>&1 | tee "$RUNNER_TEMP/order_by_limit-retest.log"
+          grep -E 'main[.]order_by_limit.*\[ pass \]' "$RUNNER_TEMP/order_by_limit-retest.log"
