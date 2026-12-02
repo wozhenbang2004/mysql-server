@@ -1,5 +1,5 @@
-name: MySQL 121648 candidate build and MTR
-on:
+name: MySQL 121648 integer scope red-green
+'on':
   push:
     branches: ['verify/mysql-121648-native']
 permissions:
@@ -20,7 +20,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -z "$(git diff 4573da3722ad8cb3395b032b06f990226dd2db4d -- . ':(exclude).github/workflows/mysql-121648-candidate.yml')"
+          git diff --exit-code 4573da3722ad8cb3395b032b06f990226dd2db4d -- . ':(exclude).github/workflows/mysql-121648-candidate.yml'
           cat > "$RUNNER_TEMP/candidate.patch" <<'PATCH'
           diff --git a/sql/sql_optimizer.cc b/sql/sql_optimizer.cc
           --- a/sql/sql_optimizer.cc
@@ -107,6 +107,100 @@ jobs:
           PATCH
           echo '66216cfaf7e485c1fc2c860c0e50323f5be459fdea391d50b50794004b27f3b4  '${RUNNER_TEMP}'/candidate.patch' | sha256sum -c -
           git apply --check --whitespace=error-all "$RUNNER_TEMP/candidate.patch"
+          cat > "$RUNNER_TEMP/integer-candidate.patch" <<'PATCH_INTEGER'
+          diff --git a/sql/sql_optimizer.cc b/sql/sql_optimizer.cc
+          --- a/sql/sql_optimizer.cc
+          +++ b/sql/sql_optimizer.cc
+          @@ -41,6 +41,7 @@
+           #include <atomic>
+           #include <bit>
+           #include <cmath>
+          +#include <cstring>
+           #include <deque>
+           #include <limits>
+           #include <memory>
+          @@ -71,6 +72,7 @@
+           #include "sql/enum_query_type.h"
+           #include "sql/error_handler.h"  // Functional_index_error_handler
+           #include "sql/field.h"
+          +#include "sql/field_common_properties.h"  // is_integer_type
+           #include "sql/handler.h"
+           #include "sql/item.h"
+           #include "sql/item_cmpfunc.h"
+          @@ -112,6 +114,7 @@
+           #include "sql/sql_join_buffer.h"  // JOIN_CACHE
+           #include "sql/sql_list.h"         // List_iterator_fast
+           #include "sql/sql_planner.h"      // calculate_condition_filter
+          +#include "sql/sql_table.h"
+           #include "sql/sql_test.h"         // print_where
+           #include "sql/sql_tmp_table.h"
+           #include "sql/system_variables.h"
+          @@ -1673,6 +1676,35 @@
+             return false;
+           }
+           
+          +static bool can_use_primary_key_order_prefix(const ORDER *order,
+          +                                             const TABLE *table) {
+          +  if (ha_legacy_type(table->s->db_type()) != DB_TYPE_INNODB ||
+          +      table->s->is_secondary_engine() || table->part_info != nullptr)
+          +    return false;
+          +
+          +  const uint pk = table->s->primary_key;
+          +  if (order->next == nullptr || pk == MAX_KEY) return false;
+          +
+          +  const KEY &primary_key = table->key_info[pk];
+          +  const Item *first = *order->item;
+          +  if (primary_key.user_defined_key_parts != 1 ||
+          +      std::strcmp(primary_key.name, primary_key_name) != 0 ||
+          +      !is_integer_type(primary_key.key_part->field->type()) ||
+          +      first->type() != Item::FIELD_ITEM ||
+          +      down_cast<const Item_field *>(first)->field !=
+          +          primary_key.key_part->field)
+          +    return false;
+          +
+          +  // Only skip comparisons of ordinary columns, not evaluation of expressions.
+          +  for (const ORDER *suffix = order->next; suffix; suffix = suffix->next) {
+          +    const Item *item = *suffix->item;
+          +    if (item->type() != Item::FIELD_ITEM) return false;
+          +    const Field *field = down_cast<const Item_field *>(item)->field;
+          +    if (field->table != table || field->is_gcol()) return false;
+          +  }
+          +  return true;
+          +}
+          +
+           void JOIN::test_skip_sort() {
+             DBUG_TRACE;
+             ASSERT_BEST_REF_IN_JOIN_ORDER(this);
+          @@ -1736,9 +1768,25 @@
+                         skip_sort_order) &&  // which is possibly skippable,
+                        !m_windows_sort)      // and WFs will not shuffle rows
+             {
+          +    ORDER order_prefix;
+          +    ORDER_with_src index_order = order;
+          +    const TABLE *table = tab->table();
+          +    if (m_select_limit != HA_POS_ERROR && query_block->table_count() == 1 &&
+          +        query_block->get_table_list() == table->pos_in_table_list &&
+          +        query_block->get_table_list()->is_base_table() &&
+          +        !query_block->is_grouped() && !query_block->is_distinct() &&
+          +        !query_block->has_windows() &&
+          +        can_use_primary_key_order_prefix(order.order, table)) {
+          +      // A primary key has no ties within the table. Use its order for index
+          +      // selection without changing the ORDER BY list used for filesort.
+          +      order_prefix = *order.order;
+          +      order_prefix.next = nullptr;
+          +      index_order.order = &order_prefix;
+          +    }
+          +
+               int dummy;
+               if ((skip_sort_order = test_if_skip_sort_order(
+          -             tab, order, m_select_limit, false,
+          +             tab, index_order, m_select_limit, false,
+                        &tab->table()->keys_in_use_for_order_by, &dummy))) {
+                 m_ordered_index_usage = ORDERED_INDEX_ORDER_BY;
+                 /*
+          PATCH_INTEGER
+          printf '%s  %s\n' 'b39a043b3c15b4739eb7316c7eecb2a6cc44779696b81b0d063ebe2594d486d9' "$RUNNER_TEMP/integer-candidate.patch" | sha256sum -c -
+          git apply --check --whitespace=error-all "$RUNNER_TEMP/integer-candidate.patch"
           printf '\n' >> mysql-test/t/order_by_limit.test
           cat >> mysql-test/t/order_by_limit.test <<'TEST'
           --echo #
@@ -138,6 +232,24 @@ jobs:
           INSERT INTO t1 VALUES (1, 0, 9), (2, 0, 9), (2, 1, 1);
           SELECT part FROM t1 ORDER BY c0 DESC, val DESC LIMIT 1;
           DROP TABLE t1;
+          
+          # Fixed-size PAD SPACE sort keys can tie after max_sort_length truncation.
+          SET @saved_max_sort_length = @@session.max_sort_length;
+          SET SESSION max_sort_length = 4;
+          CREATE TABLE t1 (
+            pk VARCHAR(6) CHARACTER SET latin1 COLLATE latin1_swedish_ci PRIMARY KEY,
+            tiebreak INT NOT NULL
+          ) ENGINE=InnoDB;
+          INSERT INTO t1
+          WITH RECURSIVE seq(n) AS (
+            SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 126
+          )
+          SELECT LPAD(n, 6, '0'), 0 FROM seq;
+          INSERT INTO t1 VALUES ('aaaaxb', 9), ('aaaazb', 1);
+          ANALYZE TABLE t1;
+          SELECT pk FROM t1 ORDER BY pk DESC, tiebreak DESC LIMIT 1;
+          DROP TABLE t1;
+          SET SESSION max_sort_length = @saved_max_sort_length;
           TEST
           git diff --check
       - name: Build and record the unmodified optimizer
@@ -150,12 +262,25 @@ jobs:
           scripts/ci/mtr.sh --parallel=1 --record main.order_by_limit 2>&1 | tee "$log"
           grep -Eq 'main[.]order_by_limit.*\[ pass \]' "$log"
           cp mysql-test/r/order_by_limit.result "$RUNNER_TEMP/order_by_limit-stock.result"
-      - name: Build and record the patched optimizer
+      - name: Build and record the earlier wider optimizer
         shell: bash
         run: |
           set -euo pipefail
           git apply --check --whitespace=error-all "$RUNNER_TEMP/candidate.patch"
           git apply "$RUNNER_TEMP/candidate.patch"
+          git diff --check
+          scripts/ci/build.sh debug
+          log="$RUNNER_TEMP/order_by_limit-wide.log"
+          scripts/ci/mtr.sh --parallel=1 --record main.order_by_limit 2>&1 | tee "$log"
+          grep -Eq 'main[.]order_by_limit.*\[ pass \]' "$log"
+          cp mysql-test/r/order_by_limit.result "$RUNNER_TEMP/order_by_limit-wide.result"
+      - name: Build and record the integer-only patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git restore --source=4573da3722ad8cb3395b032b06f990226dd2db4d --worktree -- sql/sql_optimizer.cc
+          git apply --check --whitespace=error-all "$RUNNER_TEMP/integer-candidate.patch"
+          git apply "$RUNNER_TEMP/integer-candidate.patch"
           git diff --check
           scripts/ci/build.sh debug
           log="$RUNNER_TEMP/order_by_limit-candidate.log"
@@ -173,13 +298,14 @@ jobs:
           from pathlib import Path
 
           directory = Path(sys.argv[1])
-          previous = (directory / "previous.result").read_text().rstrip()
+          previous = (directory / "previous.result").read_text()
           marker = "#\n# Bug#121648: ORDER BY suffix after a complete primary key\n#\n"
 
-          def read_result(label):
+          def read_result(label, check_prefix=True):
               prefix, sep, part = (directory / f"order_by_limit-{label}.result").read_text().partition(marker)
               assert sep, f"{label}: regression did not execute"
-              assert prefix.rstrip() == previous, f"{label}: unrelated expected output changed"
+              if check_prefix:
+                  assert prefix == previous, f"{label}: unrelated expected output changed"
               print(f"---- {label} ----\n{part}", flush=True)
               assert re.search(r"(?m)^c0\n128$", part), f"{label}: wrong primary-key result"
               assert re.search(r"(?m)^part\n0$", part), f"{label}: composite-key tie-breaker lost"
@@ -187,6 +313,10 @@ jobs:
 
           stock = read_result("stock")
           candidate = read_result("candidate")
+          wide = read_result("wide", check_prefix=False)
+          for label, result in (("stock", stock), ("candidate", candidate)):
+              assert re.search(r"(?m)^pk\naaaaxb$", result), f"{label}: changed PAD SPACE ordering"
+          assert re.search(r"(?m)^pk\naaaazb$", wide), "earlier patch did not reproduce the PAD SPACE difference"
           assert re.search(r"(?m)^\s*->\s*Sort:", stock), "stock did not reproduce the unnecessary sort"
           assert re.search(r"(?im)^\s*->\s*(?:Table|(?:Covering )?index) scan on t1\b.*actual rows=128 loops=1", stock), "stock did not read the full fixture"
           assert re.search(r"(?im)^\s*->\s*(?:Covering )?index scan on t1 using PRIMARY \(reverse\).*actual rows=1 loops=1", candidate), "candidate did not read one reverse PRIMARY row"
@@ -198,7 +328,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mysql-121648-mtr-evidence
+          name: mysql-121648-integer-mtr-evidence
           path: |
             ${{ runner.temp }}/order_by_limit-*.log
             ${{ runner.temp }}/order_by_limit-*.result
