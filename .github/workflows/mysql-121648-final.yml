@@ -16,21 +16,23 @@ jobs:
         with:
           ref: fix/mysql-121648-integer-pk-ordering
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Verify exact clean candidate
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "cd2e8e0384c20056f89a42ca4ad5efe3331e6e39"
-          test "$(git rev-parse HEAD^)" = "4573da3722ad8cb3395b032b06f990226dd2db4d"
-          test "$(git rev-parse HEAD:sql/sql_optimizer.cc)" = "56092eea3ae4ece943b6a0c567cb4c906d0cc326"
+          test "$(git rev-parse HEAD)" = "4fd933f5d06ab92348959a392b841b767e989b1c"
+          test "$(git rev-parse HEAD^)" = "cd2e8e0384c20056f89a42ca4ad5efe3331e6e39"
+          test "$(git rev-parse HEAD^^)" = "4573da3722ad8cb3395b032b06f990226dd2db4d"
+          test "$(git rev-parse HEAD:sql/sql_optimizer.cc)" = "c76f0d1bd8b001e456ebc48aa633efda1f7320ab"
           test "$(git rev-parse HEAD:mysql-test/t/order_by_limit.test)" = "a1f9d4f173f647398155bdfefa3d5608121902ad"
           test "$(git rev-parse HEAD:mysql-test/r/order_by_limit.result)" = "7252528f2aef93642694065c4b9e7e337f0efe07"
-          git diff --check HEAD^ HEAD
+          git diff --check HEAD^^ HEAD
       - name: Check formatting with upstream clang-format
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y clang-format-15
+          git show HEAD^:sql/sql_optimizer.cc | clang-format-15 --style=file --assume-filename=sql/sql_optimizer.cc | cmp - sql/sql_optimizer.cc
           clang-format-15 --style=file --dry-run --Werror -- sql/sql_optimizer.cc
       - name: Build Debug
         run: |
